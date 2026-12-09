@@ -1,14 +1,25 @@
 """Request handler and factory for the board server.
 
-``BoardHandler`` is a thin routing + HTTP-infrastructure shell that inherits
-only from :class:`http.server.BaseHTTPRequestHandler`.  It owns the routing
-tables (``do_GET`` / ``do_POST`` / ``do_PUT``), per-request account selection
-(``_select_account``) and the HTTP-infrastructure methods (``_send_response``,
-``_redirect``, ``_serve_json``, ``_problem``, …), plus the shared archive
-guards (``_effective_archive_root``, ``_require_imap_configured``,
-``_validate_archive_path``) that the services reach through the request
-context.  The public API (``BoardHandler``, ``make_board_handler``) is
-unchanged.
+``BoardHandler`` is a thin routing shell that inherits from
+:class:`http.server.BaseHTTPRequestHandler` plus three mixins that carry the
+HTTP-infrastructure, request-guard and local-endpoint methods moved out of
+the handler class:
+
+- :class:`~robotsix_auto_mail.server.handlers_http.HandlersHTTPMixin` — the
+  response sinks (``_send_response``, ``_redirect``, ``_serve_json``,
+  ``_problem``, ``_send_security_headers``), the 4xx problem responders
+  (``_not_found``, ``_bad_request``) and ``log_message``.
+- :class:`~robotsix_auto_mail.server.handlers_guards.HandlersGuardsMixin` —
+  per-request account selection (``_select_account``) and the shared archive
+  guards (``_effective_archive_root``, ``_require_imap_configured``,
+  ``_validate_archive_path``) that the services reach through the request
+  context.
+- :class:`~robotsix_auto_mail.server.handlers_probes.HandlersProbesMixin` —
+  the local non-service GET endpoints (``_serve_chat_skill``,
+  ``_serve_accounts``, ``_serve_health``, ``_serve_llm_provider_status``,
+  ``_serve_ready``, ``_serve_archive_log``, ``_serve_probe_health``).
+
+The public API (``BoardHandler``, ``make_board_handler``) is unchanged.
 
 Composition architecture
 -------------------------
@@ -30,20 +41,12 @@ request helpers ``parse_request_body`` and ``handle_post_action`` live in
 from __future__ import annotations
 
 import functools
-import json
-import logging
-from collections.abc import Callable, Mapping
-from http.cookies import SimpleCookie
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler
-from typing import TYPE_CHECKING, Any, cast
-from urllib.parse import parse_qs, unquote, urlsplit
+from typing import TYPE_CHECKING, cast
+from urllib.parse import unquote, urlsplit
 
-from robotsix_auto_mail.config import (
-    DEFAULT_ARCHIVE_ROOT,
-    ConfigurationError,
-    MailAccountsConfig,
-    MailConfig,
-)
+from robotsix_auto_mail.config import MailAccountsConfig, MailConfig
 from robotsix_auto_mail.server._account_service import AccountService
 from robotsix_auto_mail.server._action_service import ActionService
 from robotsix_auto_mail.server._archive_service import ArchiveService
@@ -53,29 +56,25 @@ from robotsix_auto_mail.server._auth_service import AuthService
 from robotsix_auto_mail.server._batch_service import BatchService
 from robotsix_auto_mail.server._compose_service import ComposeService
 from robotsix_auto_mail.server._config_service import ConfigService
-from robotsix_auto_mail.server._constants import (
-    _STATIC_CHAT_SKILL_MD,
-    GLOBAL_VIEW_ACCOUNT_ID,
-    _with_db,
-)
 from robotsix_auto_mail.server._ingest_service import IngestService
 from robotsix_auto_mail.server._mailbox_service import MailboxService
 from robotsix_auto_mail.server._reconcile_service import ReconcileService
-from robotsix_auto_mail.server._request_helpers import launch_background_worker
-from robotsix_auto_mail.server._security_headers import SECURITY_HEADERS
 from robotsix_auto_mail.server._sent_service import SentService
 from robotsix_auto_mail.server._services import ServiceContainer
 from robotsix_auto_mail.server._settings_service import SettingsService
 from robotsix_auto_mail.server._triage_service import TriageService
 from robotsix_auto_mail.server._view_service import ViewService
+from robotsix_auto_mail.server.handlers_guards import HandlersGuardsMixin
+from robotsix_auto_mail.server.handlers_http import HandlersHTTPMixin
+from robotsix_auto_mail.server.handlers_probes import HandlersProbesMixin
 
 if TYPE_CHECKING:
     from robotsix_auto_mail.server._board_handler_protocol import RequestContext
 
-logger = logging.getLogger(__name__)
 
-
-class BoardHandler(BaseHTTPRequestHandler):
+class BoardHandler(
+    HandlersHTTPMixin, HandlersGuardsMixin, HandlersProbesMixin, BaseHTTPRequestHandler
+):
     """Request handler for the robotsix-auto-mail board server.
 
     Routes ``GET /`` to a 301 redirect to ``/board``, ``GET /board`` to
@@ -387,410 +386,6 @@ class BoardHandler(BaseHTTPRequestHandler):
             self._services.get(SettingsService).handle_put_config(ctx)
             return
         self._not_found()
-
-    def _select_account(self) -> bool:
-        """Resolve the per-request account and bind its DB / mail config.
-
-        Only invoked when ``self.accounts is not None``.  Resolution
-        precedence: ``?account=`` query param → ``account`` request
-        cookie → first account in configured order (initial view).
-
-        The reserved sentinel ``GLOBAL_VIEW_ACCOUNT_ID`` (``"__all__"``)
-        selects the aggregate view instead of a single account.  The
-        aggregate view is only entered when explicitly requested via
-        ``?account=__all__`` or a pre-existing ``account=__all__`` cookie.
-
-        When there is no ``?account=``, no cookie, and at least one account
-        is configured, the handler defaults to the first account in
-        configured order and sets the ``account`` cookie so the selection
-        persists across subsequent requests.
-
-        An explicit ``?account=<id>`` that is unknown is a hard 404
-        (returns ``False`` so the caller skips dispatch).  A stale id
-        coming only from the cookie is ignored — cookies must never
-        hard-fail a request.  On success, ``self.db_path`` and
-        ``self.mail_config`` are rebound to the selected account for the
-        duration of the request and a ``Set-Cookie`` is armed when the id
-        arrived via the query param.  Returns ``True`` on success.
-        """
-        accounts = self.accounts
-        if accounts is None:  # pragma: no cover - guarded by the caller
-            return True
-        # Zero configured accounts → nothing to resolve; serve the request
-        # account-less so endpoints like /health keep working at startup.
-        if not accounts.ids():
-            return True
-        query = parse_qs(urlsplit(self.path).query)
-        query_values = query.get("account")
-        query_id = query_values[0] if query_values else None
-
-        cookie_id: str | None = None
-        cookie_header = self.headers.get("Cookie")
-        if cookie_header:
-            morsel = SimpleCookie(cookie_header).get("account")
-            if morsel is not None:
-                cookie_id = morsel.value
-
-        # -- aggregate-mode resolution -----------------------------------
-        if query_id == GLOBAL_VIEW_ACCOUNT_ID:
-            self._aggregate = True
-            self._account_cookie = self._build_account_cookie(GLOBAL_VIEW_ACCOUNT_ID)
-            self._current_account_id = GLOBAL_VIEW_ACCOUNT_ID
-            return True
-
-        if cookie_id == GLOBAL_VIEW_ACCOUNT_ID and not query_id:
-            self._aggregate = True
-            self._current_account_id = GLOBAL_VIEW_ACCOUNT_ID
-            return True
-
-        # -- explicit account resolution via query param -----------------
-        if query_id is not None:
-            try:
-                account = accounts.get(query_id)
-            except ConfigurationError:
-                # Explicit, unknown account → hard 404.
-                self._not_found()
-                return False
-            self.db_path = account.config.db_path
-            self.mail_config = account.config
-            self._current_account_id = account.account_id
-            self._account_cookie = self._build_account_cookie(account.account_id)
-            return True
-
-        # -- cookie-based resolution ------------------------------------
-        if cookie_id is not None:
-            try:
-                account = accounts.get(cookie_id)
-            except ConfigurationError:
-                # Stale/unknown cookie id → fall through to first account.
-                pass
-            else:
-                self.db_path = account.config.db_path
-                self.mail_config = account.config
-                self._current_account_id = account.account_id
-                return True
-
-        # -- fallback: first account in configured order -----------------
-        first_account = accounts.accounts[0]
-        self.db_path = first_account.config.db_path
-        self.mail_config = first_account.config
-        self._current_account_id = first_account.account_id
-        return True
-
-    def _build_account_cookie(self, account_id: str) -> str:
-        """Return a ``Set-Cookie`` value for *account_id*.
-
-        Always includes ``HttpOnly`` (block JavaScript access) and
-        ``SameSite=Lax`` (prevent CSRF on state-changing requests).
-        ``Secure`` is added when the request arrived via a TLS-terminating
-        reverse proxy that sets ``X-Forwarded-Proto: https``.
-        """
-        suffix = "; Path=/; HttpOnly; SameSite=Lax"
-        if self.headers.get("X-Forwarded-Proto") == "https":
-            suffix += "; Secure"
-        return f"account={account_id}{suffix}"
-
-    def _launch_background_worker(
-        self,
-        watermark_key: str,
-        target: Callable[..., None] | None = None,
-        args: tuple[Any, ...] = (),
-        *,
-        running_check: Callable[[str | None], bool] | None = None,
-        precheck: Callable[[Any], bool] | None = None,
-        db_path: str | None = None,
-        redirect: bool = True,
-    ) -> bool:
-        """Delegate to the shared ``launch_background_worker`` helper.
-
-        Kept as a handler method so the composition-era services (batch,
-        ingest, reconcile, triage) can guard their background work through
-        ``ctx._launch_background_worker`` — the shared single-flight watermark
-        implementation now lives in :mod:`._request_helpers`.
-        """
-        return launch_background_worker(
-            cast("RequestContext", self),
-            watermark_key,
-            target,
-            args,
-            running_check=running_check,
-            precheck=precheck,
-            db_path=db_path,
-            redirect=redirect,
-        )
-
-    @property
-    def _effective_archive_root(self) -> str:
-        """The configured archive root, or the default when no config is set."""
-        return (
-            self.mail_config.archive_root
-            if self.mail_config is not None
-            else DEFAULT_ARCHIVE_ROOT
-        )
-
-    def _require_imap_configured(self) -> bool:
-        """Guard: emit 503 when ``mail_config`` is unset.
-
-        Returns ``True`` when IMAP is configured and the caller may
-        proceed; ``False`` when a 503 response has already been sent
-        and the caller must ``return`` immediately.
-        """
-        if self.mail_config is None:
-            self._serve_json(
-                {"error": "IMAP not configured for this account"},
-                status=503,
-            )
-            return False
-        return True
-
-    def _validate_archive_path(self, *folders: str) -> tuple[bool, str]:
-        """Guard: reject ``..`` segments in archive folder paths.
-
-        Returns ``(True, archive_root)`` when all *folders* are safe.
-        Returns ``(False, "")`` after sending a 400 response when any
-        path contains a ``..`` segment.
-        """
-        archive_root = self._effective_archive_root
-        for folder in folders:
-            if ".." in folder.split("/"):
-                self._bad_request(f"'{folder}' escapes archive root")
-                return False, ""
-        return True, archive_root
-
-    def _send_security_headers(self) -> None:
-        """Write the shared security-header suite, account cookie, and end headers.
-
-        The single shared send path for both :meth:`_send_response` and
-        :meth:`_redirect`: the header set itself is defined once in
-        :data:`~robotsix_auto_mail.server._security_headers.SECURITY_HEADERS`
-        (``secure`` BALANCED preset), so the two paths cannot drift.
-        """
-        for name, value in SECURITY_HEADERS:
-            self.send_header(name, value)
-        if self._account_cookie is not None:
-            self.send_header("Set-Cookie", self._account_cookie)
-        self.end_headers()
-
-    def _send_response(
-        self,
-        body: bytes | str,
-        status: int = 200,
-        content_type: str = "text/plain; charset=utf-8",
-    ) -> None:
-        """Write a complete response (status line, headers, body).
-
-        The single place that writes response headers + body — all
-        handler methods delegate here (the only other writer is
-        ``_redirect``, which emits a bodiless ``Location`` redirect).
-        """
-        encoded = body.encode("utf-8") if isinstance(body, str) else body
-        self.send_response(status)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(encoded)))
-        self._send_security_headers()
-        self.wfile.write(encoded)
-
-    def _redirect(self, location: str, code: int = 301) -> None:
-        """Send a redirect to *location*.
-
-        Defense-in-depth at the sink: if *location* carries any CR/LF
-        or other ASCII control character (which could split the HTTP
-        response and inject extra headers), fall back to ``/board`` so
-        the ``Location`` header can never carry such a value.
-        """
-        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in location):
-            location = "/board"
-        self.send_response(code)
-        self.send_header("Location", location)
-        self._send_security_headers()
-
-    def _not_found(self) -> None:
-        """Send a 404 Not Found as an RFC 7807 problem response."""
-        self._problem(
-            status=404,
-            kind="not-found",
-            title="Not Found",
-            detail="The requested resource was not found.",
-        )
-
-    def _bad_request(self, message: str) -> None:
-        """Send a 400 Bad Request as an RFC 7807 problem response."""
-        self._problem(
-            status=400,
-            kind="bad-request",
-            title="Bad Request",
-            detail=message,
-        )
-
-    def _serve_json(self, payload: Mapping[str, object], status: int = 200) -> None:
-        """Serialize *payload* as JSON and send it with *status*."""
-        self._send_response(
-            json.dumps(payload),
-            status=status,
-            content_type="application/json; charset=utf-8",
-        )
-
-    def _problem(
-        self,
-        status: int,
-        kind: str,
-        title: str,
-        detail: str,
-        instance: str | None = None,
-    ) -> None:
-        """Send an RFC 7807 problem-details JSON error response.
-
-        Every API error response uses this single envelope so clients can
-        parse one shape: ``{"type": "urn:robotsix:error:<kind>", "title",
-        "detail", "instance": self.path}``.  *instance* defaults to the
-        request path (as recommended by RFC 7807).
-        """
-        self._serve_json(
-            {
-                "type": f"urn:robotsix:error:{kind}",
-                "title": title,
-                "detail": detail,
-                "instance": instance if instance is not None else self.path,
-            },
-            status=status,
-        )
-
-    def _serve_chat_skill(self) -> None:
-        """Serve GET /chat-skill — Claude SKILL.md for the chat-access standard."""
-        self._send_response(
-            _STATIC_CHAT_SKILL_MD,
-            content_type="text/markdown; charset=utf-8",
-        )
-
-    def _serve_accounts(self) -> None:
-        """Serve GET /accounts — list configured mail accounts as JSON.
-
-        Returns ``{"accounts": [{"id": …, "address": …, "label": …,
-        "healthy": …}, …]}``.  Read-only — no side effects.
-        """
-        from robotsix_auto_mail.db.queries import get_account_health
-
-        if self.accounts is None:
-            self._serve_json({"accounts": []})
-            return
-
-        result: list[dict[str, object]] = []
-        for account in self.accounts.accounts:
-            healthy: bool | None = None
-            try:
-                with _with_db(account.config.db_path, skip_migrations=True) as conn:
-                    health = get_account_health(conn)
-                if health is not None:
-                    healthy = health.get("status") == "ok"
-            except Exception:
-                logger.debug(
-                    "Could not check health for account %s",
-                    account.account_id,
-                    exc_info=True,
-                )
-            result.append(
-                {
-                    "id": account.account_id,
-                    "address": account.config.username,
-                    "label": account.label,
-                    "healthy": healthy,
-                }
-            )
-
-        self._serve_json({"accounts": result})
-
-    def _serve_health(self) -> None:
-        """Serve GET /health — liveness check."""
-        self._serve_json({"status": "ok"}, status=200)
-
-    def _serve_llm_provider_status(self) -> None:
-        """Serve GET /llm/provider-status — llmio provider-failover state.
-
-        Surfaces which provider slot (default Anthropic / fallback
-        OpenRouter) is serving LLM calls and, while failover is armed,
-        when the default slot returns.
-        """
-        from robotsix_llmio.core import get_failover_status
-
-        self._serve_json(get_failover_status().model_dump(mode="json"), status=200)
-
-    def _serve_ready(self) -> None:
-        """Serve GET /readyz — readiness check (verifies the SQLite store)."""
-        try:
-            with _with_db(self.db_path) as conn:
-                conn.execute("SELECT 1")
-        except Exception as exc:  # datastore unreachable
-            self._serve_json({"status": "unavailable", "error": str(exc)}, status=503)
-            return
-        self._serve_json({"status": "ready"}, status=200)
-
-    def _serve_archive_log(self) -> None:
-        """Serve GET /archive-log — read-only archive audit trail.
-
-        Query params:
-        - ``limit`` (int, default 100): max entries to return.
-        - ``since`` (ISO 8601): only entries archived at or after this time.
-        - ``folder`` (str): only entries whose ``dest_folder`` equals this value.
-        """
-        from robotsix_auto_mail.db import list_archive_audit_entries
-
-        params = parse_qs(urlsplit(self.path).query)
-        limit_str = params.get("limit", ["100"])[0]
-        since = params.get("since", [None])[0]
-        folder = params.get("folder", [None])[0]
-
-        try:
-            limit = int(limit_str)
-        except ValueError, TypeError:
-            self._bad_request("limit must be an integer")
-            return
-
-        if limit < 1 or limit > 1000:
-            self._bad_request("limit must be between 1 and 1000")
-            return
-
-        with _with_db(self.db_path) as conn:
-            entries = list_archive_audit_entries(
-                conn, limit=limit, since=since, folder=folder
-            )
-        self._serve_json({"entries": entries}, status=200)
-
-    def _serve_probe_health(self) -> None:
-        """Serve GET /probe-health — on-demand IMAP + SMTP connectivity probe.
-
-        Iterates all configured accounts, probes each one, persists the result
-        in each account's ``account_health`` watermark, and returns a JSON
-        summary.
-        """
-        from robotsix_auto_mail.core.health import probe_account, utcnow
-        from robotsix_auto_mail.db.queries import write_account_health
-
-        accounts = self.accounts
-        if accounts is None:
-            self._serve_json({"accounts": {}}, status=200)
-            return
-
-        result: dict[str, dict[str, str | None]] = {}
-        for account in accounts.accounts:
-            status, error = probe_account(account.config)
-            with _with_db(account.config.db_path) as conn:
-                write_account_health(
-                    conn,
-                    status=status,
-                    error=error,
-                    checked_at=utcnow(),
-                )
-            result[account.account_id] = {"status": status, "error": error}
-
-        self._serve_json({"accounts": result}, status=200)
-
-    def log_message(self, format: str, *args: object) -> None:
-        """Log HTTP access via the structlog-enabled logger."""
-        logging.getLogger("robotsix_auto_mail.http.access").info(
-            "%s - %s",
-            self.client_address[0],
-            format % args,
-        )
 
 
 def make_board_handler(

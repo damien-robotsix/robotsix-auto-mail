@@ -342,6 +342,9 @@ modules:
       - src/robotsix_auto_mail/server/_constants.py
       - src/robotsix_auto_mail/server/adapters.py
       - src/robotsix_auto_mail/server/handlers.py
+      - src/robotsix_auto_mail/server/handlers_guards.py
+      - src/robotsix_auto_mail/server/handlers_http.py
+      - src/robotsix_auto_mail/server/handlers_probes.py
       - tests/server/test_frame_headers.py
       - src/robotsix_auto_mail/server/_account_service.py
       - src/robotsix_auto_mail/server/_action_service.py
