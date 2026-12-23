@@ -2,8 +2,11 @@
 
 Contains the ``MailboxInfo`` dataclass, special-use detection, LIST-line
 parsing, and the cross-folder / fallback UID resolution helpers.  These
-reference ``ImapClient`` only as a forward-ref type annotation to keep the
-runtime import graph acyclic (``utils`` ← ``mailbox`` ← ``client``).
+type their ``client`` argument against a small :class:`typing.Protocol`
+(``_FolderOps``) instead of importing ``ImapClient``, so the module stays
+a leaf in the import graph (``utils`` ← ``mailbox`` ← ``client``) with no
+``mailbox -> client`` edge (which previously formed the import cycle
+``_folders -> mailbox -> client -> _folders``).
 """
 
 from __future__ import annotations
@@ -11,17 +14,31 @@ from __future__ import annotations
 import dataclasses
 import logging
 import shlex
-from typing import TYPE_CHECKING
+from typing import Protocol
 
 from .errors import ImapMessageNotFoundError
 from .utils import imap_utf7_decode
 
 _logger = logging.getLogger(__name__)
 
-if TYPE_CHECKING:
-    # Type-only import, guarded by TYPE_CHECKING — never executed at runtime,
-    # so there is no real import cycle between mailbox and client.
-    from .client import ImapClient  # lgtm[py/unsafe-cyclic-import]
+
+class _FolderOps(Protocol):
+    """Structural protocol for the subset of ``ImapClient`` the resolve
+    helpers rely on.
+
+    Declared as a :class:`typing.Protocol` rather than importing
+    ``ImapClient`` so ``mailbox`` stays a leaf module — the helpers call
+    only ``select_folder`` / ``search_uids`` / ``list_folders``, so a
+    structural type keeps the runtime import graph acyclic.
+    """
+
+    def select_folder(self, name: str) -> int: ...
+
+    def search_uids(
+        self, criteria: str = "ALL", charset: str | None = None
+    ) -> list[int]: ...
+
+    def list_folders(self) -> list[MailboxInfo]: ...
 
 
 # ---------------------------------------------------------------------------
@@ -136,7 +153,7 @@ def _parse_list_line(line: bytes) -> MailboxInfo:
 
 
 def resolve_uid_with_fallback(
-    client: ImapClient,
+    client: _FolderOps,
     source_folder: str,
     uid: int,
     message_id: str,
@@ -194,7 +211,7 @@ def _is_waste_folder(name: str) -> bool:
 
 
 def cross_folder_resolve(
-    client: ImapClient,
+    client: _FolderOps,
     message_id: str,
     source_folder: str | None = None,
 ) -> tuple[str, int] | None:
