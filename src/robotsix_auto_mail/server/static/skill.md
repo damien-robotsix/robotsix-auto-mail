@@ -124,6 +124,14 @@ All GET endpoints below are read-only and safe to call without confirmation.
   **400** (missing params), **404** (unknown folder/uid), **502** (IMAP
   error).
 
+- **`GET /archive-log?limit=N&since=<ISO 8601>&folder=<path>`** → JSON
+  `{"entries":[…]}`.
+  Returns the archive subsystem's read-only audit log — one entry per
+  archived message (source, destination folder, timestamp).  Optional
+  `?limit=N` (default 100, max 1000), `?since=<ISO 8601>` (only entries
+  archived at or after that time), and `?folder=<path>` (only entries whose
+  destination folder equals it).  Read-only — no side effects.
+
 ### Sent folder (outbound mail)
 
 - **`GET /sent/messages?account=<id>`** → JSON `{"folder":"…","total":N,"shown":N,"messages":[…]}`.
@@ -189,6 +197,7 @@ All GET endpoints below are read-only and safe to call without confirmation.
     `POST /archive-proposal`).
   - Any batch operation (`POST /batch-delete`, `POST /batch-archive`,
     `POST /batch-archive-folder`).
+  - Saving notes on a mail record (`POST /save-notes`).
   - Deleting or archiving individual messages (`POST /delete`,
     `POST /archive`).
   - Moving messages between archive folders (`POST /archive-move`).
